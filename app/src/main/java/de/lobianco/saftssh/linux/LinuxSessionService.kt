@@ -17,6 +17,10 @@ import java.util.Collections
 private const val TAG = "LinuxSessionService"
 private const val NOTIF_CHANNEL_ID = "linux_session"
 private const val NOTIF_ID = 1
+/** Must match the main app's minimum for the userland sshd's root password. */
+private const val MIN_SSHD_PASSWORD_LENGTH = 12
+/** One-shot hand-over file for the sshd secret, inside the userland's /tmp. */
+private const val SSHD_SECRET_FILE = ".lobishell-sshd-secret"
 
 /** Only the main LobiShell app may use this service. NOT enforced via a custom Android
  *  permission — a dangerous-protectionLevel custom permission with no recognized permission
@@ -222,14 +226,23 @@ class LinuxSessionService : Service() {
 
     /** Builds the one-shot setup + launch script run inside the userland. Runs entirely as root
      *  (proot `--root-id`) before `exec`-ing into sshd itself, so the same PID persists as sshd
-     *  for the session's whole lifetime. The secret is passed via an env var (never interpolated
-     *  into the script text) so it can never break out of its quoted `"$LOBISHELL_SSHD_SECRET"`
-     *  expansion regardless of its contents. */
+     *  for the session's whole lifetime. The secret is handed over in a one-shot 0600 file
+     *  ([SSHD_SECRET_FILE] in the userland's /tmp, see [writeSshdSecretFile]) that the script
+     *  reads into a plain (unexported) shell variable and deletes straight away — never
+     *  interpolated into the script text, and never in argv / environ of the long-lived proot,
+     *  su or sshd processes (audit PLG-12). */
     private fun buildSshdSetupScript(port: Int, authMode: String): String {
+        // pubkey mode: root may only log in with a key, even if a password was set earlier.
         val authLines = if (authMode == "pubkey")
-            "PasswordAuthentication no\\nPubkeyAuthentication yes\\n"
+            "PermitRootLogin prohibit-password\\nPasswordAuthentication no\\nPubkeyAuthentication yes\\n"
         else
-            "PasswordAuthentication yes\\nPubkeyAuthentication yes\\n"
+            "PermitRootLogin yes\\nPasswordAuthentication yes\\nPubkeyAuthentication yes\\n"
+        // sshd is reachable from the whole LAN/hotspot as root, so damp brute force (few tries per
+        // connection, early-drop of parallel unauthenticated connections, short grace time) and
+        // turn off what isn't needed. Only options OpenSSH has accepted for many years — an
+        // unknown keyword is a fatal config error and sshd would never start.
+        val hardeningLines = "PermitEmptyPasswords no\\nMaxAuthTries 3\\nMaxStartups 3:50:10\\n" +
+            "LoginGraceTime 30\\nX11Forwarding no\\n"
         val applySecret = if (authMode == "pubkey")
             "mkdir -p /root/.ssh && chmod 700 /root/.ssh && " +
             "printf '%s\\n' \"\$LOBISHELL_SSHD_SECRET\" > /root/.ssh/authorized_keys && " +
@@ -242,7 +255,8 @@ class LinuxSessionService : Service() {
         // through was masking install failures as a plain "connection refused" with nothing in
         // logcat to explain why. Everything is logged to a file inside the rootfs so it survives
         // even though this proot invocation has no progress callback back to the main app.
-        return "exec >/tmp/lobishell-sshd-setup.log 2>&1; " +
+        return "LOBISHELL_SSHD_SECRET=\$(cat /tmp/$SSHD_SECRET_FILE 2>/dev/null); rm -f /tmp/$SSHD_SECRET_FILE; " +
+            "exec >/tmp/lobishell-sshd-setup.log 2>&1; " +
             "mkdir -p /etc/ssh && " +
             "{ [ -e /etc/ssh/ssh_host_rsa_key ] || ssh-keygen -A; } && " +
             // NEEDRESTART_MODE=a (automatic) + Dpkg::Use-Pty=0: openssh-server's postinst pulls in
@@ -273,8 +287,22 @@ class LinuxSessionService : Service() {
             // "started" in this service while ss/netstat outside saw nothing listening.
             "mkdir -p /run/sshd && " +
             applySecret +
-            "printf 'Port $port\\nListenAddress 0.0.0.0\\nPermitRootLogin yes\\n${authLines}UsePAM no\\n' > /etc/ssh/sshd_config && " +
+            // `>` rewrites the whole file on every start, so re-running on an existing userland
+            // never accumulates duplicate lines.
+            "printf 'Port $port\\nListenAddress 0.0.0.0\\n${authLines}${hardeningLines}UsePAM no\\n' > /etc/ssh/sshd_config && " +
+            "unset LOBISHELL_SSHD_SECRET && " +
             "exec /usr/sbin/sshd -D -p $port"
+    }
+
+    /** Writes the sshd secret to [SSHD_SECRET_FILE] in the userland's host-side tmp dir (bound to
+     *  /tmp in both proot and root-chroot mode), readable by the plugin's own uid only. The setup
+     *  script deletes it again as its very first step. */
+    private fun writeSshdSecretFile(f: File, secret: String) {
+        f.delete()
+        f.createNewFile()
+        f.setReadable(false, false); f.setWritable(false, false)
+        f.setReadable(true, true); f.setWritable(true, true)
+        f.writeText(secret)
     }
 
     /** Starts (idempotent) a persistent sshd for [userlandId] on [port], as its OWN proot
@@ -304,6 +332,17 @@ class LinuxSessionService : Service() {
             AppLog.w(TAG, "startSshd[$userlandId]: rootfs not installed yet")
             return false
         }
+        // Defensive twin of the main app's check: this sshd accepts root logins from the whole
+        // LAN, so an older / modified app must not be able to open it with a guessable password.
+        if (authMode == "password" && secret.length < MIN_SSHD_PASSWORD_LENGTH) {
+            AppLog.w(TAG, "startSshd[$userlandId]: refused — password mode needs at least " +
+                "$MIN_SSHD_PASSWORD_LENGTH characters (got ${secret.length}); use a longer password or public-key mode")
+            return false
+        }
+        // Deleted again in `finally` unless sshd's script was actually launched (it removes the
+        // file itself then), so no early return below leaves the secret lying around.
+        val secretFile = File(RootfsInstaller.tmpDir(this, userlandId), SSHD_SECRET_FILE)
+        var launched = false
         return try {
             // See the identical check + comment in buildSession() — same proot/16KB-page limitation.
             val hostPageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE)
@@ -314,6 +353,7 @@ class LinuxSessionService : Service() {
             RootfsInstaller.configureRootfs(this, userlandId)
             val rootfs = RootfsInstaller.rootfsDir(this, userlandId).absolutePath
             val tmp    = RootfsInstaller.tmpDir(this, userlandId).apply { mkdirs() }.absolutePath
+            writeSshdSecretFile(secretFile, secret)
 
             val session: SessionImpl
             if (rootChroot) {
@@ -337,14 +377,10 @@ class LinuxSessionService : Service() {
                     AppLog.w(TAG, "startSshd[$userlandId]: root chroot requested but no root access is available")
                     return false
                 }
-                // The secret is folded into the script text as a local shell variable (single-
-                // quoted, with embedded quotes escaped) rather than passed as an env var: the
-                // chroot exec below runs under `/usr/bin/env -i`, which clears the whole
-                // environment except the handful of vars it explicitly lists — an env-var secret
-                // would simply vanish before the script ever saw it. A local variable assignment
-                // baked into the script itself has no such dependency on what survives env -i.
-                val secretQuoted = "'" + secret.replace("'", """'\''""") + "'"
-                val innerScript = "LOBISHELL_SSHD_SECRET=$secretQuoted; " + buildSshdSetupScript(port, authMode)
+                // The secret reaches the script through the secret file (see buildSshdSetupScript):
+                // it used to be baked into the script text, which then sat in this sh's environ and
+                // in su's argv for sshd's whole lifetime.
+                val innerScript = buildSshdSetupScript(port, authMode)
                 val fullScript = RootContainerSupport.buildRootChrootScript(rootfs, tmp, innerScript)
                 val result = PtyLauncher.forkAndExec(
                     "/system/bin/sh",
@@ -378,7 +414,6 @@ class LinuxSessionService : Service() {
                     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                     "TERM=xterm-256color",
                     "LANG=C.UTF-8",
-                    "LOBISHELL_SSHD_SECRET=$secret",
                     "/bin/bash", "-c", script,
                 )
                 val env = arrayOf(
@@ -389,6 +424,7 @@ class LinuxSessionService : Service() {
                 val result = PtyLauncher.forkAndExec(prootBin, args, env, 80, 24, "") ?: return false
                 session = SessionImpl(result[0], result[1])
             }
+            launched = true
             sshdSessions[userlandId] = session
             openSessions.add(session)
             promoteToForeground()
@@ -405,6 +441,8 @@ class LinuxSessionService : Service() {
         } catch (e: Exception) {
             AppLog.e(TAG, "startSshd[$userlandId] failed", e)
             false
+        } finally {
+            if (!launched) secretFile.delete()
         }
     }
 
@@ -609,7 +647,7 @@ class LinuxSessionService : Service() {
                 // and let ITS normal command lookup find "su" on $PATH, exactly like an interactive
                 // user typing `su -c ...` would. The actual script is passed through an env var
                 // (not interpolated into the command line) so its own internal quotes never need
-                // double-escaping — same trick already used for LOBISHELL_SSHD_SECRET above.
+                // double-escaping — same trick as the root-chroot sshd launch above.
                 binary = "/system/bin/sh"
                 args = arrayOf("sh", "-c", "exec su -c \"\$LOBISHELL_ROOT_SCRIPT\"")
                 linker = ""
