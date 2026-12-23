@@ -51,6 +51,8 @@ object RootContainerSupport {
     fun buildRootChrootScript(rootfs: String, tmp: String, innerScript: String): String {
         // The mount+chroot body, run INSIDE a mount namespace (see the unshare wrapper below).
         val body =
+            // See GUEST_UMASK: su hands us the app's 077, inherited by everything in the chroot.
+            GUEST_UMASK +
             "mkdir -p '$tmp'; " +
             "mountpoint -q '$rootfs/dev'  || mount --bind /dev  '$rootfs/dev'; " +
             // `mount --bind /dev` is NON-recursive, so the host's separate devpts mount under
@@ -64,7 +66,18 @@ object RootContainerSupport {
             "mountpoint -q '$rootfs/sys'  || mount --bind /sys  '$rootfs/sys'; " +
             "mountpoint -q '$rootfs/proc' || mount --bind /proc '$rootfs/proc'; " +
             "mountpoint -q '$rootfs/tmp'  || mount --bind '$tmp' '$rootfs/tmp'; " +
-            "exec chroot '$rootfs' /usr/bin/env -i " +
+            // Password hashes a root chroot may have rewritten as real root (chpasswd keeps the
+            // file's mode — older plugin versions extracted /etc/shadow world-readable), which
+            // this app can't fix itself. Done here, as root, on every start; cheap.
+            "chmod o-rwx '$rootfs/etc/shadow' '$rootfs/etc/gshadow' 2>/dev/null; " +
+            // Android's network groups (inet 3003, net_raw 3004 — RootfsInstaller.NETWORK_GROUPS):
+            // without them every root process that drops its capabilities (ping, apt's sandbox,
+            // Chromium's child processes) has no network at all. Which groups su hands out differs
+            // between root solutions, and this chroot is entered without a login (no initgroups),
+            // so set them explicitly with the guest's own setpriv (util-linux, part of
+            // ubuntu-base) — skipped if it's missing.
+            "G=; [ -x '$rootfs/usr/bin/setpriv' ] && G='/usr/bin/setpriv --groups=0,3003,3004'; " +
+            "exec chroot '$rootfs' \$G /usr/bin/env -i " +
             "HOME=/root TERM=xterm-256color LANG=C.UTF-8 " +
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin " +
             "LOBISHELL_INNER_SCRIPT=" + shellSingleQuote(innerScript) + " " +

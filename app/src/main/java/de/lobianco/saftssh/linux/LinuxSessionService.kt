@@ -22,6 +22,12 @@ private const val MIN_SSHD_PASSWORD_LENGTH = 12
 /** One-shot hand-over file for the sshd secret, inside the userland's /tmp. */
 private const val SSHD_SECRET_FILE = ".lobishell-sshd-secret"
 
+/** Prefix for every script run in the guest. This app's processes have Android's umask 077, which
+ *  the guest inherits: everything created there (also by package scripts, e.g. systemd-resolved's
+ *  0600 resolv.conf) was private to its owner — in a root chroot that shut out every other user and
+ *  every root process without capabilities. 022 is what a normal Linux login has. */
+internal const val GUEST_UMASK = "umask 022; "
+
 /** Only the main LobiShell app may use this service. NOT enforced via a custom Android
  *  permission — a dangerous-protectionLevel custom permission with no recognized permission
  *  group renders as "Allow LobiShell to perform an unknown action?" in the system grant dialog
@@ -255,7 +261,8 @@ class LinuxSessionService : Service() {
         // through was masking install failures as a plain "connection refused" with nothing in
         // logcat to explain why. Everything is logged to a file inside the rootfs so it survives
         // even though this proot invocation has no progress callback back to the main app.
-        return "LOBISHELL_SSHD_SECRET=\$(cat /tmp/$SSHD_SECRET_FILE 2>/dev/null); rm -f /tmp/$SSHD_SECRET_FILE; " +
+        return GUEST_UMASK +
+            "LOBISHELL_SSHD_SECRET=\$(cat /tmp/$SSHD_SECRET_FILE 2>/dev/null); rm -f /tmp/$SSHD_SECRET_FILE; " +
             "exec >/tmp/lobishell-sshd-setup.log 2>&1; " +
             "mkdir -p /etc/ssh && " +
             "{ [ -e /etc/ssh/ssh_host_rsa_key ] || ssh-keygen -A; } && " +
@@ -352,7 +359,7 @@ class LinuxSessionService : Service() {
             }
             RootfsInstaller.configureRootfs(this, userlandId)
             val rootfs = RootfsInstaller.rootfsDir(this, userlandId).absolutePath
-            val tmp    = RootfsInstaller.tmpDir(this, userlandId).apply { mkdirs() }.absolutePath
+            val tmp    = RootfsInstaller.ensureTmpDir(this, userlandId).absolutePath
             writeSshdSecretFile(secretFile, secret)
 
             val session: SessionImpl
@@ -484,6 +491,7 @@ class LinuxSessionService : Service() {
      *  the service directory exists, then execs into runsvdir so its PID persists as the
      *  supervisor for the session's whole lifetime. */
     private fun buildRunitSetupScript(): String =
+        GUEST_UMASK +
         "exec >/tmp/lobishell-runit-setup.log 2>&1; " +
         "mkdir -p /etc/service && " +
         // Same first-launch concurrent-apt avoidance as the sshd path: wait for runsvdir (installed
@@ -524,7 +532,7 @@ class LinuxSessionService : Service() {
             }
             RootfsInstaller.configureRootfs(this, userlandId)
             val rootfs = RootfsInstaller.rootfsDir(this, userlandId).absolutePath
-            val tmp    = RootfsInstaller.tmpDir(this, userlandId).apply { mkdirs() }.absolutePath
+            val tmp    = RootfsInstaller.ensureTmpDir(this, userlandId).absolutePath
             val libDir = File(filesDir, "usr/lib").absolutePath
             val nativeLib = applicationInfo.nativeLibraryDir
             val prootBin = "$nativeLib/libproot.so"
@@ -611,7 +619,7 @@ class LinuxSessionService : Service() {
                 RootfsInstaller.configureRootfs(this, userlandId)
                 progress("Starting Ubuntu (root chroot)…")
                 val rootfs = RootfsInstaller.rootfsDir(this, userlandId).absolutePath
-                val tmp    = RootfsInstaller.tmpDir(this, userlandId).apply { mkdirs() }.absolutePath
+                val tmp    = RootfsInstaller.ensureTmpDir(this, userlandId).absolutePath
                 // NB: runit is intentionally NOT in this root-chroot list. Its dpkg postinst talks
                 // to PID 1 directly (not via invoke-rc.d, so policy-rc.d doesn't stop it) and fails
                 // in the chroot — and a single failing postinst aborts the WHOLE apt transaction.
@@ -675,7 +683,7 @@ class LinuxSessionService : Service() {
             RootfsInstaller.configureRootfs(this, userlandId)
             progress("Starting Ubuntu (proot)…")
             val rootfs = RootfsInstaller.rootfsDir(this, userlandId).absolutePath
-            val tmp    = RootfsInstaller.tmpDir(this, userlandId).apply { mkdirs() }.absolutePath
+            val tmp    = RootfsInstaller.ensureTmpDir(this, userlandId).absolutePath
             val libDir = File(filesDir, "usr/lib").absolutePath
             // proot + its loader ship as native libs in the exec-allowed nativeLibraryDir.
             val nativeLib = applicationInfo.nativeLibraryDir
@@ -695,7 +703,7 @@ class LinuxSessionService : Service() {
             val pkgs = "curl wget ca-certificates git python3 python3-pip nano vim less htop " +
                 "unzip zip iputils-ping iproute2 net-tools dnsutils openssh-client openssh-server " +
                 "gnupg sudo file tree"
-            val firstRun =
+            val firstRun = GUEST_UMASK +
                 "if [ ! -e /etc/.lobishell_setup ]; then " +
                 "printf '\\n\\033[1mInstall recommended packages?\\033[0m\\n(%s)\\n[Y/n] ' '$pkgs'; " +
                 "read ans; case \"\$ans\" in " +
